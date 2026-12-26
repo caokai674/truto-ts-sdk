@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.6.0
+
+**A write is no longer sent again when it may already have gone through.** Until now, a create that got a 408, 502, 503 or 504 was sent up to 3 times, and each send could make the record again.
+
+What changes for your code:
+
+- Creates, updates, deletes and every other write are sent once after a 408, 502, 503 or 504. After a 429 or 425 they are still repeated, because those refuse the call before it does anything. 409 is unchanged.
+- This also holds for a 5xx that you add with `retryStatusCodes`. To get the repeats back for a call that is safe to send twice, set the new option `safeToRetry: true`.
+- A batch request and a custom API `POST` count as writes, also when they only read. Set `safeToRetry: true` on those.
+- The error of a write that may have gone through says so: its `message` ends with "This write may have gone through, so the record may already exist. Check before you send it again.", and it has the new fields `truto_write_result: 'unclear'` and `truto_write_message`. This covers 408, every 5xx, a timeout and a broken connection. If you compare `message` with a fixed text, compare `statusText` or `statusCode` instead.
+- Reads are now also repeated after a broken connection. They wait about 1 second, then 2, before each repeat. Until now they were repeated at once.
+- `Retry-After` is followed on 425 (else `defaultRetryAfter`, 10 seconds) and on 408 and 5xx too, not only on 429. It can be a date, and 0 means at once. When it asks for more than 24 hours, or more than 60 seconds after a 408 or 5xx, the call is not repeated.
+- There is no more wait after the last try, and `onRetry` and `onRateLimited` run only when the call will be sent again. `onRetry` gets no status code after a broken connection.
+- An error answer whose body is not valid JSON now throws a `TrutoError` with its status and no `data`. Until now it threw a `SyntaxError`. An error body that never ends is given up after `timeout`.
+
+New options:
+
+- `noRetry` on the client (`new TrutoApi({ token, noRetry: true })`) sends every call once.
+- `safeToRetry` on a call: `true` repeats it like a read, `false` treats it as a write.
+- `batchRequest.create`, `customApi`, `mcp` and `datastore.test` take the same options as other calls, as their last argument.
+
+With an `Idempotency-Key`: a create, an update or a custom method of the unified API or the Proxy API, or a `batchRequest`, that has one is still repeated after an unclear answer. Truto stores the first answer for 24 hours, errors too, so the repeat can return the same error, and a repeat sent soon after the first request may run again. When such a call still fails, look the record up, then send it with a new key. See "Idempotency-Key" in the README.
+
 ## 2.5.0
 
 - MCP server calls on `integratedAccount`, matching the Python SDK: `createMcpServer`, `listMcpServers`, `getMcpServer`, `updateMcpServer` and `deleteMcpServer`, with the types `McpServer`, `McpServerConfig`, `McpServerPerIpLimit`, `McpServerCreatePayload`, `McpServerCreateResult` and `McpServerUpdatePayload`.
