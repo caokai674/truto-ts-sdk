@@ -239,14 +239,16 @@ Look the record up before you send the write again.
 A call that you cancel with an `AbortSignal` throws your own abort reason, unchanged and without this text. A write that you cancel may have gone through too.
 
 ### Retry Options
-The SDK repeats a failed call only when a second send does no harm:
+What the SDK does after a failed call depends on the answer, and on whether the call reads or writes:
 
 | Answer | Reads | Writes |
 | --- | --- | --- |
-| 429, 425 | Repeated after `Retry-After`, or after `defaultRetryAfter` seconds when there is none | The same: the call was refused before it did anything |
+| 429, 425 | Repeated after `Retry-After`, or after `defaultRetryAfter` seconds when there is none | The same, with the limit below |
 | 409 | Repeated at once | Repeated at once |
 | 408, 502, 503, 504, a broken connection | Repeated after `Retry-After`, or after about 1 second, then 2, 4 and so on up to 30 | **Not repeated**: the record may already exist |
 | The SDK's own `timeout` | Not repeated | Not repeated |
+
+**The limit of a repeat after a 429 or 425:** some writes make several requests to the app. Such a call can get a 429 for a later request, after an earlier one already wrote. The API does not say so yet, so the SDK repeats the whole call, and the first part can be written twice. If that would do harm, set `noRetry: true` on the call. An error answer that has `truto_write_result: 'unclear'` in its body is not repeated on a write, whatever its status, unless you set `safeToRetry: true`.
 
 - A read is a `GET`, or a unified or Proxy API method named `list`, `get` or `download`. The MCP calls `initialize` and `listTools` are reads too. Every other call is a write, also a batch request or a custom API `POST` that only reads.
 - `safeToRetry: true` makes a call repeat like a read. Use it for a `POST` that only searches, and for a batch request that only reads.
@@ -256,20 +258,21 @@ The SDK repeats a failed call only when a second send does no harm:
 - `webhook.test()` is never repeated: it sends a test event, and the API answers 502 when your endpoint refuses it, so a repeat would send the event again. `integratedAccount.createMcpServer()` is never repeated either.
 
 #### Idempotency-Key
-A create, an update or a custom method of the unified API or the Proxy API, and a `batchRequest`, is repeated after an unclear answer when you send it with an `Idempotency-Key` header:
+A write with an `Idempotency-Key` header is also sent once after an unclear answer. To repeat it, set `safeToRetry: true` with the key:
 
 ```javascript
 await trutoApi.unifiedApi.create(body, params, {
   headers: { 'Idempotency-Key': crypto.randomUUID() },
+  safeToRetry: true,
 })
 ```
 
 The key makes a second record less likely. It does not rule one out:
 
 - Truto stores the first answer for 24 hours, errors too, and returns it for the same key. If only the connection broke, the repeat gets the stored result. If the first answer was a 502, the repeat gets that 502 again.
-- A repeat sent soon after the first request may run again, because the first answer may not be stored yet.
+- A repeat sent while the first request still runs, or soon after it, may run again, because the first answer is not stored yet.
 
-When the call still fails, look the record up first, and then send it with a new key. If a second record would do real harm, add `noRetry: true`. Truto ignores the header on other calls (deletes, the custom API, webhooks), so a key does not make those repeat.
+When the call fails with an unclear answer, look the record up first. If it is not there, send the call with a new key. Truto reads the header on creates, updates and custom methods of the unified API and the Proxy API, and on `batchRequest`. It ignores it on other calls (deletes, the custom API, webhooks).
 
 #### All options
 

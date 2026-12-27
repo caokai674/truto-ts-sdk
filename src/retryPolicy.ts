@@ -3,22 +3,30 @@
  *
  * A read is safe to send twice. A write is not: after a 502 or a broken
  * connection nobody knows whether the app made the record, and a second send
- * can make it twice. So a write goes out again only when the answer says it
- * was refused before it did anything (429, 425), or when the caller made a
- * second send safe.
+ * can make it twice. So after such an answer a write goes out again only when
+ * the caller says that a second send does no harm (`safeToRetry`). An
+ * `Idempotency-Key` alone is not enough: a repeat can arrive while the first
+ * call still runs, and then it runs too.
+ *
+ * A 429 or 425 usually turns a call away at the start, so a write is repeated
+ * after one. The limit: a call that makes several requests to the app can get
+ * a 429 for a later request, after an earlier one already wrote. Truto's
+ * answer does not say so yet, so the SDK cannot see it and repeats the whole
+ * call. `noRetry` avoids that. An answer that does say so
+ * (`truto_write_result: 'unclear'`) counts as unclear, whatever its status.
  */
 
 /** The statuses that are sent again when the call may be. */
 const RETRY_STATUS_CODES = [408, 409, 425, 429, 502, 503, 504]
 
-/** Refused before the call did anything: safe to send again, also a write. */
-const REFUSED_STATUS_CODES = [425, 429]
+/** "Try later": also a write is repeated, with the limit named above. */
+const TRY_LATER_STATUS_CODES = [425, 429]
 
 /**
  * The longest `Retry-After` that is followed, in seconds. With a longer one
  * the error is thrown at once. (A timer over about 24.8 days fires at once.)
  */
-const LONGEST_WAIT_AFTER_REFUSAL = 24 * 60 * 60
+const LONGEST_WAIT_AFTER_TRY_LATER = 24 * 60 * 60
 const LONGEST_WAIT_AFTER_FAILURE = 60
 
 const LONGEST_BACKOFF = 30
@@ -42,7 +50,7 @@ export type RetryRules = {
   read: boolean
   /** The caller said that a second send is safe. */
   safeToRetry: boolean
-  /** Truto keeps the call's answer under its `Idempotency-Key`. */
+  /** A write whose answer Truto keeps under its `Idempotency-Key`. */
   keyed: boolean
   noRetry: boolean
   statusCodes: number[]
@@ -59,6 +67,8 @@ export type Failure = {
   marked?: boolean
   /** Never sent again: it ran past its time limit, or its answer is no JSON. */
   final?: boolean
+  /** `fetch` refused the call itself, so it never left. Never sent again. */
+  unsent?: boolean
 }
 
 export function retryRules(
@@ -81,7 +91,7 @@ export function retryRules(
       traits.read ??
       ['GET', 'HEAD', 'OPTIONS'].includes(method),
     safeToRetry: options.safeToRetry === true,
-    keyed: isKeyed(endpoint, method, headers),
+    keyed: !traits.read && isKeyed(endpoint, method, headers),
     noRetry: !!options.noRetry,
     statusCodes: [...RETRY_STATUS_CODES, ...(options.retryStatusCodes || [])],
     defaultRetryAfter: options.defaultRetryAfter || 10,
@@ -107,13 +117,17 @@ function isKeyed(
 }
 
 /** Whether the failure leaves open what the call did. */
-function isUnclear({ status, marked }: Failure): boolean {
+function isUnclear({ status, marked, unsent }: Failure): boolean {
+  if (unsent) return false
   return status === undefined || status === 408 || status >= 500 || !!marked
 }
 
 /** Whether the failed try may have made or changed a record. */
 export function mayHaveWritten(rules: RetryRules, failure: Failure): boolean {
-  return isUnclear(failure) && (!rules.read || !!failure.marked)
+  // `safeToRetry` makes a write repeat like a read. One with a key is still a
+  // write, and its next send needs a new key.
+  const write = !rules.read || (rules.safeToRetry && rules.keyed)
+  return isUnclear(failure) && (write || !!failure.marked)
 }
 
 /**
@@ -125,21 +139,19 @@ export function secondsUntilRetry(
   failure: Failure,
   tries: number
 ): number | null {
-  const { status } = failure
-  if (rules.noRetry || failure.final || tries >= rules.maxTries) return null
+  const { status, final, unsent } = failure
+  if (rules.noRetry || final || unsent) return null
+  if (tries >= rules.maxTries) return null
   if (status !== undefined && !rules.statusCodes.includes(status)) return null
 
   const unclear = isUnclear(failure)
-  if (unclear) {
-    const safe =
-      rules.safeToRetry || rules.keyed || (rules.read && !failure.marked)
-    if (!safe) return null
-  }
+  const safe = rules.safeToRetry || (rules.read && !failure.marked)
+  if (unclear && !safe) return null
 
   const asked = parseRetryAfter(failure.retryAfter)
-  if (status !== undefined && REFUSED_STATUS_CODES.includes(status)) {
+  if (status !== undefined && TRY_LATER_STATUS_CODES.includes(status)) {
     const wait = asked ?? rules.defaultRetryAfter
-    return wait > LONGEST_WAIT_AFTER_REFUSAL ? null : wait
+    return wait > LONGEST_WAIT_AFTER_TRY_LATER ? null : wait
   }
   if (unclear) {
     if (asked === null) return backoff(tries)

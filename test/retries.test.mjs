@@ -284,12 +284,27 @@ for (const [name, call] of [
   })
 }
 
-test('a refused create that stays refused is a clear answer', async () => {
+test('a create that gets a 429 each time throws that 429, with no text about a record', async () => {
   const { sentAt, error, took } = await send(create(), [429])
   assert.deepEqual(sentAt, [0, 10, 20])
   assert.equal(took, 20, 'no wait after the last try')
   assert.equal(error.message, 'Status 429')
   assert.equal(error.truto_write_result, undefined)
+})
+
+test('a create whose app wrote before a 429 is repeated, and noRetry avoids it', async () => {
+  // The call makes two requests to the app: the first one writes, and the app
+  // turns the second one away. The answer does not say so.
+  const app = () => {
+    const made = []
+    return { made, answer: () => (made.push('contact'), json(429)) }
+  }
+  const repeated = app()
+  await send(create(), [repeated.answer])
+  assert.equal(repeated.made.length, 3, 'the limit the README names')
+  const once = app()
+  await send(create({ noRetry: true }), [once.answer])
+  assert.equal(once.made.length, 1)
 })
 
 test('a read follows a short Retry-After on a 503, and gives up on a long one', async () => {
@@ -431,13 +446,96 @@ test('a cancel ends the wait for the next try', async () => {
   assert.equal(error, stop.signal.reason)
 })
 
-test('a create that fetch refuses to send is not unclear', async () => {
-  globalThis.fetch = real.fetch
-  const truto = new TrutoApi({ token: 'x\ny', baseUrl: BASE })
-  await assert.rejects(create()(truto), err => {
-    assert.equal(err.truto_write_result, undefined)
-    return !err.message.includes(UNCLEAR)
+/** Makes one call with the real `fetch`, and counts how often it was asked. */
+async function sendForReal(call, options) {
+  let tries = 0
+  globalThis.fetch = (...args) => {
+    tries++
+    return real.fetch(...args)
+  }
+  const truto = new TrutoApi({ token: 'x', ...options })
+  const outcome = await call(truto).then(
+    value => ({ value }),
+    error => ({ error })
+  )
+  return { ...outcome, tries }
+}
+
+const stream = () =>
+  new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"name":"A"}'))
+      controller.close()
+    },
   })
+async function* generated() {
+  yield new TextEncoder().encode('{"name":"A"}')
+}
+const post = init => t =>
+  t.apiClient.request('/proxy/contacts', { method: 'POST', ...init })
+
+for (const [name, call, options] of [
+  ['a GET with a body', t => t.apiClient.request('/a', { body: { a: 1 } })],
+  ['a HEAD with a body', post({ method: 'HEAD', body: 'a' })],
+  ['a bad method', post({ method: 'PO ST' })],
+  ['a method that fetch forbids', post({ method: 'TRACE' })],
+  ['a bad header value', create({ headers: { 'x-a': 'a\nb' } })],
+  ['a bad header name', create({ headers: { 'x a': 'a' } })],
+  ['a token with a line break', create(), { token: 'x\ny' }],
+  ['a base address with no https://', create(), { baseUrl: 'api.test' }],
+  ['a base address with a port only', read(), { baseUrl: 'localhost:3000' }],
+  ['a name and password in the address', create(), { baseUrl: 'http://a:b@c' }],
+  ['a stream with no duplex', post({ body: stream() })],
+  ['a generator with no duplex', post({ body: generated() })],
+  ['a signal that is none', create({ signal: {} })],
+]) {
+  test(`${name} never leaves: it throws at once, as fetch says it`, async () => {
+    const { error, tries } = await sendForReal(call, {
+      baseUrl: 'http://127.0.0.1:1',
+      ...options,
+    })
+    assert.equal(tries, 1)
+    assert.ok(error instanceof TypeError, String(error))
+    assert.ok(!error.message.includes(UNCLEAR), error.message)
+    assert.equal(error.truto_write_result, undefined)
+  })
+}
+
+test('a stream that can be sent arrives whole, and a hang-up after it is unclear', async t => {
+  const got = []
+  const server = createServer(async (req, res) => {
+    let text = ''
+    for await (const chunk of req) text += chunk
+    got.push(text)
+    if (req.url.includes('hang-up')) return req.socket.destroy()
+    res.setHeader('content-type', 'application/json')
+    res.end('{"id":"c1"}')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  const options = { baseUrl: `http://127.0.0.1:${server.address().port}` }
+  for (const body of [stream, generated]) {
+    const sent = await sendForReal(
+      post({ body: body(), duplex: 'half' }),
+      options
+    )
+    assert.deepEqual(sent, { value: { id: 'c1' }, tries: 1 })
+    const lost = await sendForReal(
+      t =>
+        t.apiClient.request('/hang-up', {
+          method: 'POST',
+          body: body(),
+          duplex: 'half',
+        }),
+      options
+    )
+    assert.equal(lost.tries, 1)
+    assert.ok(lost.error.message.endsWith(UNCLEAR), lost.error.message)
+  }
+  assert.deepEqual(got, Array(4).fill('{"name":"A"}'))
 })
 
 test('an answer that is not the JSON it says it is', async () => {
@@ -504,23 +602,33 @@ function keepingAnswers(first, lag = 0) {
   }
 }
 
-test('a create with a key gets the kept answer when only the connection broke', async () => {
+const NEW_KEY =
+  ' Then use a new Idempotency-Key: the old one can return this error again for 24 hours.'
+
+for (const [answer, reply] of UNCLEAR_ANSWERS) {
+  test(`a create with a key also goes out once after ${answer}`, async () => {
+    const { sentAt, error } = await send(create(KEY), [reply, 200])
+    assert.deepEqual(sentAt, [0])
+    assert.ok(error.message.endsWith(UNCLEAR + NEW_KEY), error.message)
+  })
+}
+
+test('a create with a key and safeToRetry gets the kept answer when only the connection broke', async () => {
   const api = keepingAnswers({ status: 200, body: { id: 'c1' }, lost: true })
-  const { sentAt, value } = await send(create(KEY), [api.answer])
+  const call = create({ ...KEY, ...SAFE })
+  const { sentAt, value } = await send(call, [api.answer])
   assertWaited(sentAt, [1])
   assert.deepEqual(value, { id: 'c1' })
   assert.equal(api.writes(), 1)
 })
 
-test('a create with a key gets a kept 502 again, and the error says to use a new key', async () => {
+test('a create with a key and safeToRetry gets a kept 502 again, and the error says to use a new key', async () => {
   const api = keepingAnswers({ status: 502, body: {} })
-  const { sentAt, error } = await send(create(KEY), [api.answer])
+  const call = create({ ...KEY, ...SAFE })
+  const { sentAt, error } = await send(call, [api.answer])
   assertWaited(sentAt, [1, 2])
   assert.equal(api.writes(), 1)
-  assert.equal(
-    error.message,
-    `Status 502. ${UNCLEAR} Then use a new Idempotency-Key: the old one can return this error again for 24 hours.`
-  )
+  assert.equal(error.message, `Status 502. ${UNCLEAR}${NEW_KEY}`)
 })
 
 test('a create with a key gets a kept 429 again, without its Retry-After', async () => {
@@ -535,15 +643,20 @@ test('a create with a key gets a kept 429 again, without its Retry-After', async
   assert.equal(error.message, 'Status 429')
 })
 
-test('a create with a key runs again when its answer is not kept yet', async () => {
-  const api = keepingAnswers({ status: 502, body: {} }, 60)
-  const { sentAt, value } = await send(create(KEY), [api.answer])
+test('a create with a key runs again when its answer is not kept yet: only safeToRetry allows it', async () => {
+  const kept = () => keepingAnswers({ status: 502, body: {} }, 60)
+  const repeated = kept()
+  const call = create({ ...KEY, ...SAFE })
+  const { sentAt, value } = await send(call, [repeated.answer])
   assertWaited(sentAt, [1])
   assert.deepEqual(value, { id: 'c1' })
-  assert.equal(api.writes(), 2, 'the README warns about this one')
+  assert.equal(repeated.writes(), 2, 'the README warns about this one')
+  const once = kept()
+  await send(create(KEY), [once.answer])
+  assert.equal(once.writes(), 1)
 })
 
-test('a key counts only where Truto reads it', async () => {
+test('only where Truto reads the key does the error ask for a new one', async () => {
   const batch = { integrated_account_id: ACCOUNT, resources: [] }
   for (const call of [
     t => t.unifiedApi.update('c1', {}, unified, KEY),
@@ -551,7 +664,9 @@ test('a key counts only where Truto reads it', async () => {
     t => t.proxyApi.create({}, proxy, { headers: { 'Idempotency-Key': 'k' } }),
     t => t.batchRequest.create(batch, undefined, KEY),
   ]) {
-    assertWaited((await send(call, [502])).sentAt, [1, 2])
+    const { sentAt, error } = await send(call, [502])
+    assert.equal(sentAt.length, 1)
+    assert.ok(error.message.endsWith(UNCLEAR + NEW_KEY), error.message)
   }
   for (const call of [
     t => t.unifiedApi.delete('c1', unified, KEY),
@@ -559,12 +674,18 @@ test('a key counts only where Truto reads it', async () => {
     t => t.apiClient.create('webhook', {}, undefined, KEY),
     create({ headers: { 'Idempotency-Key': '' } }),
   ]) {
-    assert.equal((await send(call, [502])).sentAt.length, 1)
+    const { sentAt, error } = await send(call, [502])
+    assert.equal(sentAt.length, 1)
+    assert.ok(error.message.endsWith(UNCLEAR), error.message)
   }
+  // A read makes no record, so its error does not ask to check for one.
+  const list = t =>
+    t.proxyApi.customMethod('list', {}, proxy, { ...KEY, ...SAFE })
+  assert.equal((await send(list, [502])).error.message, 'Status 502')
 })
 
-test('a create with a key that ends in a clear error after an unclear one still says to check', async () => {
-  const { error } = await send(create(KEY), [502, 400])
+test('a create with a key and safeToRetry that ends in a clear error after an unclear one still says to check', async () => {
+  const { error } = await send(create({ ...KEY, ...SAFE }), [502, 400])
   assert.equal(error.statusCode, 400)
   assert.ok(error.message.includes(UNCLEAR))
 })

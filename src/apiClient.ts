@@ -105,9 +105,12 @@ export class ApiClient {
     for (let tries = 1; ; tries++) {
       let error: unknown
       let failure: Failure
+      const request = { ...init, headers }
+      // Asked before the send for a stream, because the send uses it up.
+      const refused = isStream(init?.body) && !canBeSent(url, request)
 
       try {
-        const response = await pTimeout(fetch(url, { ...init, headers }), {
+        const response = await pTimeout(fetch(url, request), {
           milliseconds: timeout * 1000,
         })
         if (response.ok) {
@@ -127,12 +130,16 @@ export class ApiClient {
           marked: get(data, 'truto_write_result') === 'unclear',
         }
       } catch (err) {
-        // Cancelled by the caller, or refused before it was sent. A cancel's
-        // error can be one object for many calls, so it is never changed.
-        if (signal?.aborted || !canBeSent(url, headers)) throw err
+        // Cancelled by the caller. A cancel's error can be one object for many
+        // calls, so it is never changed.
+        if (signal?.aborted) throw err
         const timedOut = err instanceof TimeoutError
         error = timedOut ? new TrutoTimeoutError() : err
-        failure = { final: timedOut || err instanceof SyntaxError }
+        failure = {
+          final: timedOut || err instanceof SyntaxError,
+          unsent:
+            refused || (!isStream(init?.body) && !canBeSent(url, request)),
+        }
       }
 
       unclearWrite = unclearWrite || mayHaveWritten(rules, failure)
@@ -241,11 +248,21 @@ export class ApiClient {
   }
 }
 
-/** False when `fetch` refuses the call by its address or headers alone. */
-function canBeSent(url: string, headers: Record<string, string>): boolean {
+/** A body that can be sent once: a web or Node stream, or a generator. */
+function isStream(body: unknown): boolean {
+  if (typeof body !== 'object' || body === null) return false
+  return 'getReader' in body || Symbol.asyncIterator in body
+}
+
+/**
+ * False when `fetch` refuses the call before it goes out: a bad address,
+ * header or method, a `GET` with a body, a stream it cannot send. `fetch`
+ * builds the same `Request` first, and building one reads no stream.
+ */
+function canBeSent(url: string, init: Record<string, unknown>): boolean {
   try {
-    new URL(url)
-    new Headers(headers)
+    if (!/^https?:$/.test(new URL(url).protocol)) return false
+    new Request(url, init as RequestInit)
     return true
   } catch {
     return false
