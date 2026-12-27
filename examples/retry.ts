@@ -1,8 +1,8 @@
 import TrutoApi from '../src'
 
 // Reads: each one is repeated after a rate limit, a 5xx or a broken connection.
-// A create would go out again only after a rate limit (see "Retry Options" in
-// the README).
+// A create goes out again after a 429, 425 or 409, not after a 5xx or a broken
+// connection (see "Retry Options" in the README).
 
 const truto = new TrutoApi({
   token: process.env.TRUTO_API_TOKEN as string,

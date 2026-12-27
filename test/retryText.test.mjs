@@ -1,6 +1,8 @@
 // What our own texts say about a repeat after a 429 or 425. A call that makes
 // several requests to the app can get one after an earlier request wrote, so no
-// text may say that such a call did nothing.
+// text may say that such a call did nothing. The first test catches known
+// wordings only: a new wording can pass it. The last test, which requires the
+// README and the release note to state the limit, is the real protection.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'

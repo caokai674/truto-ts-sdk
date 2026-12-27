@@ -143,7 +143,10 @@ export class ApiClient {
       }
 
       unclearWrite = unclearWrite || mayHaveWritten(rules, failure)
-      const seconds = secondsUntilRetry(rules, failure, tries)
+      // The send used a stream up, so there is nothing left to send again.
+      const seconds = isStream(init?.body)
+        ? null
+        : secondsUntilRetry(rules, failure, tries)
 
       if (seconds === null) {
         if (unclearWrite && !traits.noRecord) {
@@ -261,9 +264,9 @@ function isStream(body: unknown): boolean {
  */
 function canBeSent(url: string, init: Record<string, unknown>): boolean {
   try {
-    if (!/^https?:$/.test(new URL(url).protocol)) return false
-    new Request(url, init as RequestInit)
-    return true
+    // A browser takes a relative address and completes it with the page's own.
+    const request = new Request(url, init as RequestInit)
+    return /^https?:$/.test(new URL(request.url).protocol)
   } catch {
     return false
   }

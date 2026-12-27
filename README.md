@@ -254,6 +254,7 @@ What the SDK does after a failed call depends on the answer, and on whether the 
 - `safeToRetry: true` makes a call repeat like a read. Use it for a `POST` that only searches, and for a batch request that only reads.
 - `safeToRetry: false` makes a call count as a write. A `list`, `get` or `download` that an override points at an address that writes still counts as a read, because the SDK sees only its name. Set `safeToRetry: false` or `noRetry: true` on it.
 - `noRetry: true` sends a call once, whatever the answer. Set it on the client to turn every repeat off: `new TrutoApi({ token, noRetry: true })`. A call with `noRetry: false` is then still repeated.
+- A call whose body is a stream is sent once, whatever the answer, because a stream can be read only once.
 - `Retry-After` can be seconds or a date. When it asks for more than 24 hours, or more than 60 seconds after a 408 or 5xx, the call is not repeated and you get the error at once.
 - `webhook.test()` is never repeated: it sends a test event, and the API answers 502 when your endpoint refuses it, so a repeat would send the event again. `integratedAccount.createMcpServer()` is never repeated either.
 

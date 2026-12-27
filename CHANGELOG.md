@@ -14,6 +14,7 @@ What changes for your code:
 - Reads are now also repeated after a broken connection. They wait about 1 second, then 2, before each repeat. Until now they were repeated at once.
 - `Retry-After` is followed on 425 (else `defaultRetryAfter`, 10 seconds) and on 408 and 5xx too, not only on 429. It can be a date, and 0 means at once. When it asks for more than 24 hours, or more than 60 seconds after a 408 or 5xx, the call is not repeated.
 - There is no more wait after the last try, and `onRetry` and `onRateLimited` run only when the call will be sent again. `onRetry` gets no status code after a broken connection.
+- A call whose body is a stream is sent once, and you get the error of its answer. Until now the SDK tried to send the used stream again, and you got a `TypeError`.
 - A call that `fetch` refuses to send (a bad address, header or method, a `GET` with a body) still throws at once, with the error unchanged.
 - An error answer whose body is not valid JSON now throws a `TrutoError` with its status and no `data`. Until now it threw a `SyntaxError`. An error body that never ends is given up after `timeout`.
 

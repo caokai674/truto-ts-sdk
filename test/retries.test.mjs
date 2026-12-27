@@ -3,6 +3,7 @@
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { Readable } from 'node:stream'
 import TrutoApi, { TrutoError, TrutoTimeoutError } from '../dist/module.js'
 
 const BASE = 'https://api.example.test'
@@ -12,12 +13,14 @@ const UNCLEAR =
 
 const real = {
   fetch: globalThis.fetch,
+  Request: globalThis.Request,
   setTimeout: globalThis.setTimeout,
   clearTimeout: globalThis.clearTimeout,
   now: Date.now,
 }
 afterEach(() => {
   globalThis.fetch = real.fetch
+  globalThis.Request = real.Request
   globalThis.setTimeout = real.setTimeout
   globalThis.clearTimeout = real.clearTimeout
   Date.now = real.now
@@ -536,6 +539,83 @@ test('a stream that can be sent arrives whole, and a hang-up after it is unclear
     assert.ok(lost.error.message.endsWith(UNCLEAR), lost.error.message)
   }
   assert.deepEqual(got, Array(4).fill('{"name":"A"}'))
+})
+
+/** A real server on this computer; `answer` gets each request once it is read. */
+async function serve(t, answer) {
+  const got = []
+  const server = createServer(async (req, res) => {
+    let text = ''
+    for await (const chunk of req) text += chunk
+    got.push(`${req.method} ${req.url} ${text}`.trim())
+    answer(req, res)
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  return { got, baseUrl: `http://127.0.0.1:${server.address().port}` }
+}
+
+test('a call whose body is a stream is sent once, and throws the error of its answer', async t => {
+  const { got, baseUrl } = await serve(t, (req, res) => {
+    res.writeHead(Number(req.url.slice(1)), {
+      'content-type': 'application/json',
+      'retry-after': '0',
+    })
+    res.end('{"message":"no"}')
+  })
+  const node = () => Readable.from([Buffer.from('{"name":"A"}')])
+  const calls = [429, 425, 409, 502].flatMap(status =>
+    [stream, generated, node].map(body => ({ status, body }))
+  )
+  for (const { status, body } of calls) {
+    const { error, tries } = await sendForReal(
+      t =>
+        t.apiClient.request(`/${status}`, {
+          method: 'POST',
+          body: body(),
+          duplex: 'half',
+          safeToRetry: true,
+        }),
+      { baseUrl }
+    )
+    assert.ok(error instanceof TrutoError, String(error))
+    assert.deepEqual([error.statusCode, tries], [status, 1])
+  }
+  assert.deepEqual(
+    got,
+    calls.map(({ status }) => `POST /${status} {"name":"A"}`)
+  )
+})
+
+test('a relative base address, as in a browser: a broken write is unclear, a broken read goes again', async t => {
+  const { got, baseUrl: page } = await serve(t, req => req.socket.destroy())
+  // A browser completes a relative address with the page's; Node refuses it.
+  globalThis.Request = class extends real.Request {
+    constructor(url, init) {
+      super(new URL(url, page), init)
+    }
+  }
+  const failed = async call => {
+    globalThis.fetch = (url, init) => real.fetch(new URL(url, page), init)
+    const truto = new TrutoApi({ token: 'x', baseUrl: '/api' })
+    return call(truto).then(assert.fail, error => error)
+  }
+  const lost = await failed(create())
+  assert.ok(lost.message.endsWith(UNCLEAR), lost.message)
+  assert.equal(lost.truto_write_result, 'unclear')
+  assert.equal(got.length, 1)
+  await failed(read({ maxRetries: 2 }))
+  assert.deepEqual(
+    got.map(line => line.split(/[ ?]/, 2).join(' ')),
+    [
+      'POST /api/unified/crm/contacts',
+      'GET /api/unified/crm/contacts/c1',
+      'GET /api/unified/crm/contacts/c1',
+    ]
+  )
 })
 
 test('an answer that is not the JSON it says it is', async () => {
